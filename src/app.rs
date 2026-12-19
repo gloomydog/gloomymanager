@@ -107,6 +107,8 @@ pub struct App {
     pub progress: Arc<Progress>,
     pub external: Option<External>,
     pub quit: bool,
+    /// 処理の後始末が済みしだい終了する
+    quitting: bool,
     preview_stale: bool,
     focus: Option<OsString>,
     remembered: HashMap<PathBuf, OsString>,
@@ -167,6 +169,7 @@ impl App {
             progress,
             external: None,
             quit: false,
+            quitting: false,
             preview_stale: false,
             focus,
             remembered: HashMap::new(),
@@ -261,6 +264,7 @@ impl App {
             Msg::Job(d) => {
                 self.jobs -= 1;
                 if self.jobs == 0 {
+                    self.quit |= self.quitting;
                     self.progress.cancel.store(false, Relaxed);
                 }
                 if !d.trashed.is_empty() {
@@ -446,6 +450,12 @@ impl App {
                         Ask::Delete(v) => {
                             self.selected.clear();
                             self.submit(Job::Delete(v));
+                        }
+                        // 作りかけのコピーを片付けてから終了する
+                        Ask::Quit if self.jobs > 0 => {
+                            self.progress.cancel.store(true, Relaxed);
+                            self.quitting = true;
+                            self.info("Stopping… (q: quit now)");
                         }
                         Ask::Quit => self.quit = true,
                     }
@@ -700,6 +710,7 @@ impl App {
             }
             KeyCode::Char('R') => self.reload(),
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('q') if self.quitting => self.quit = true,
             KeyCode::Char('q') if self.jobs > 0 => self.mode = Mode::Confirm(Ask::Quit),
             KeyCode::Char('q') => self.quit = true,
             _ => {}

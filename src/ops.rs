@@ -1,10 +1,10 @@
 //! コピー・移動・削除などのファイル操作。既存のファイルは決して上書きしない。
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, FileTimes, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -37,6 +37,8 @@ pub struct Done {
 pub struct Progress {
     pub cancel: AtomicBool,
     pub bytes: AtomicU64,
+    /// コピーする総量。名前の変更だけで済むなど、不明なら 0
+    pub total: AtomicU64,
     /// コピー先がネットワーク上で、書き込みの完了を確かめる必要がある
     sync: AtomicBool,
 }
@@ -44,6 +46,7 @@ pub struct Progress {
 pub fn job_worker(rx: Receiver<Job>, tx: Sender<Msg>, prog: Arc<Progress>) {
     while let Ok(job) = rx.recv() {
         prog.bytes.store(0, Relaxed);
+        prog.total.store(0, Relaxed);
         if tx.send(Msg::Job(run(job, &prog))).is_err() {
             return;
         }
@@ -62,12 +65,16 @@ fn run(job: Job, prog: &Progress) -> Done {
     let (verb, suffix) = match job {
         Job::Paste { srcs, dir, cut } => {
             prog.sync.store(places::is_remote(&dir), Relaxed);
+            measure(&srcs, &dir, !cut, prog);
             for s in &srcs {
                 note(s, paste(s, &dir, cut, prog));
             }
             if cut { ("Moved", "") } else { ("Copied", "") }
         }
         Job::Trash(paths) => {
+            if let Ok(d) = trash_dir() {
+                measure(&paths, d.parent().unwrap_or(&d), false, prog);
+            }
             for p in &paths {
                 note(p, trash(p, prog).map(|t| trashed.push(t)));
             }
@@ -143,8 +150,7 @@ fn paste(src: &Path, dir: &Path, cut: bool, prog: &Progress) -> io::Result<()> {
     if cut {
         move_path(src, &dst, prog)
     } else {
-        guard_inside(src, &dst)?;
-        copy_tree(src, &dst, prog)
+        transfer(src, &dst, prog).map(|_| ())
     }
 }
 
@@ -197,27 +203,130 @@ fn move_path(src: &Path, dst: &Path, prog: &Progress) -> io::Result<()> {
     guard_mounts(src)?;
     match rename_noreplace(src, dst) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            guard_inside(src, dst)?;
             // 全てコピーできた場合にだけ元を消す
-            copy_tree(src, dst, prog)?;
-            remove(src)
+            let recs = transfer(src, dst, prog)?;
+            remove_copied(&recs)
         }
         r => r,
     }
 }
 
-fn copy_tree(src: &Path, dst: &Path, prog: &Progress) -> io::Result<()> {
+/// コピーした項目の記録。移動元の削除と、失敗時の後始末に使う。
+struct Rec {
+    src: PathBuf,
+    dst: PathBuf,
+    is_dir: bool,
+    /// 読み始めた時点の移動元
+    id: FileId,
+}
+
+/// (inode, サイズ, 更新時刻)。一致すれば内容は変わっていないとみなす。
+type FileId = (u64, u64, i64, i64);
+
+fn file_id(m: &Metadata) -> FileId {
+    (m.ino(), m.size(), m.mtime(), m.mtime_nsec())
+}
+
+/// src を dst にコピーする。完了するまでは仮の名前で書くので、途中で止まっても
+/// 完成したものと見分けがつく。失敗した場合は、作ったものを消す。
+fn transfer(src: &Path, dst: &Path, prog: &Progress) -> io::Result<Vec<Rec>> {
+    guard_inside(src, dst)?;
+    let dir = dst.parent().unwrap_or(Path::new("/"));
+    let tmp = (0..)
+        .map(|n| dir.join(format!(".fm-part-{}-{n}", std::process::id())))
+        .find(|p| !exists(p))
+        .unwrap();
+    let mut recs = Vec::new();
+    match copy_tree(src, &tmp, prog, &mut recs).and_then(|()| rename_noreplace(&tmp, dst)) {
+        Ok(()) => Ok(recs),
+        Err(e) => {
+            discard(&recs);
+            Err(e)
+        }
+    }
+}
+
+/// 作りかけのコピーを消す。自分が作ったものだけを対象にする。
+fn discard(recs: &[Rec]) {
+    for r in recs.iter().filter(|r| r.is_dir) {
+        // 書き込めない権限を写した後でも中身を消せるようにする
+        let _ = fs::set_permissions(&r.dst, Permissions::from_mode(0o700));
+    }
+    for r in recs.iter().rev() {
+        let _ = if r.is_dir { fs::remove_dir(&r.dst) } else { fs::remove_file(&r.dst) };
+    }
+}
+
+/// 移動元のうち、コピーした時点から変わっていないものだけを消す。
+/// コピー中に増えたり書き換えられたりしたものは残す。
+fn remove_copied(recs: &[Rec]) -> io::Result<()> {
+    let mut err = None;
+    for r in recs.iter().rev() {
+        let res = if r.is_dir {
+            // 空でなければ失敗するので、増えたファイルは消えない
+            fs::remove_dir(&r.src)
+        } else {
+            fs::symlink_metadata(&r.src).and_then(|m| {
+                if file_id(&m) == r.id {
+                    fs::remove_file(&r.src)
+                } else {
+                    Err(other("changed while moving"))
+                }
+            })
+        };
+        if let Err(e) = res
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            err.get_or_insert(e);
+        }
+    }
+    match err {
+        None => Ok(()),
+        Some(e) => Err(other(&format!("copied, but some originals were kept ({e})"))),
+    }
+}
+
+/// コピーが必要な総量を調べる。always が偽なら、別のファイルシステムへ移る分だけを数える。
+fn measure(srcs: &[PathBuf], dir: &Path, always: bool, prog: &Progress) {
+    fn size(p: &Path, prog: &Progress) -> u64 {
+        match fs::symlink_metadata(p) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(m) if m.is_dir() && !prog.cancel.load(Relaxed) => fs::read_dir(p)
+                .map(|d| d.flatten().map(|e| size(&e.path(), prog)).sum())
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+    let dev = fs::metadata(dir).map(|m| m.dev()).ok();
+    let total = srcs
+        .iter()
+        .filter(|s| always || fs::symlink_metadata(s).map(|m| m.dev()).ok() != dev)
+        .map(|s| size(s, prog))
+        .sum();
+    prog.total.store(total, Relaxed);
+}
+
+fn copy_tree(src: &Path, dst: &Path, prog: &Progress, recs: &mut Vec<Rec>) -> io::Result<()> {
     check_cancel(prog)?;
     let mut md = fs::symlink_metadata(src)?;
     let ft = md.file_type();
+    let rec = |is_dir, m: &Metadata| Rec {
+        src: src.to_owned(),
+        dst: dst.to_owned(),
+        is_dir,
+        id: file_id(m),
+    };
     if ft.is_symlink() {
-        return symlink(fs::read_link(src)?, dst);
+        symlink(fs::read_link(src)?, dst)?;
+        recs.push(rec(false, &md));
+        return Ok(());
     }
     let out = if ft.is_dir() {
         DirBuilder::new().mode(0o700).create(dst)?;
+        recs.push(rec(true, &md));
         for e in fs::read_dir(src)? {
             let e = e?;
-            copy_tree(&e.path(), &dst.join(e.file_name()), prog)?;
+            copy_tree(&e.path(), &dst.join(e.file_name()), prog, recs)?;
         }
         File::open(dst)?
     } else if ft.is_file() {
@@ -225,16 +334,11 @@ fn copy_tree(src: &Path, dst: &Path, prog: &Progress) -> io::Result<()> {
         // 確認後にすり替えられていても、実際に開いたファイルの属性を使う
         md = r.metadata()?;
         let mut w = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
-        if let Err(e) = copy_data(&mut r, &mut w, prog) {
-            let _ = fs::remove_file(dst);
-            return Err(e);
-        }
+        recs.push(rec(false, &md));
+        copy_data(&mut r, &mut w, prog)?;
         // ネットワーク越しの書き込みエラーは後から届く。移動元を消す前に、ここで成否を確かめる
-        if prog.sync.load(Relaxed)
-            && let Err(e) = w.sync_all()
-        {
-            let _ = fs::remove_file(dst);
-            return Err(e);
+        if prog.sync.load(Relaxed) {
+            w.sync_all()?;
         }
         w
     } else {
@@ -248,14 +352,21 @@ fn copy_tree(src: &Path, dst: &Path, prog: &Progress) -> io::Result<()> {
     Ok(())
 }
 
-/// 64MiB ごとに区切り、進捗表示と中断を可能にする。
+/// 8MiB ごとに区切り、進捗表示と中断を可能にする。
 /// io::copy は Linux では copy_file_range を使うためカーネル内で完結する。
 fn copy_data(r: &mut File, w: &mut File, prog: &Progress) -> io::Result<()> {
+    let mut unsynced = 0;
     loop {
         check_cancel(prog)?;
-        let n = io::copy(&mut r.take(64 << 20), w)?;
+        let n = io::copy(&mut r.take(8 << 20), w)?;
         if n == 0 {
             return Ok(());
+        }
+        // 溜め込んだ書き込みを時々送り切り、表示が実際の進み具合からずれないようにする
+        unsynced += n;
+        if prog.sync.load(Relaxed) && unsynced >= 64 << 20 {
+            w.sync_data()?;
+            unsynced = 0;
         }
         prog.bytes.fetch_add(n, Relaxed);
     }
@@ -460,6 +571,64 @@ mod tests {
         symlink(t.0.join("real"), t.0.join("ln")).unwrap();
         remove(&t.0.join("ln")).unwrap();
         assert!(t.0.join("real/f").exists());
+    }
+
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<_> =
+            fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn move_keeps_what_changed_meanwhile() {
+        let t = Tmp::new("mv");
+        let (s, d) = (t.0.join("s"), t.0.join("d"));
+        fs::create_dir_all(s.join("sub")).unwrap();
+        for f in ["same", "edited", "sub/x"] {
+            fs::write(s.join(f), "1").unwrap();
+        }
+        let recs = transfer(&s, &d, &Progress::default()).unwrap();
+        // コピーの後、削除の前に変化があった場合
+        fs::write(s.join("edited"), "longer").unwrap();
+        fs::write(s.join("added"), "new").unwrap();
+        assert!(remove_copied(&recs).is_err());
+        assert_eq!(names(&s), ["added", "edited"]);
+        assert_eq!(names(&d), ["edited", "same", "sub"]);
+        // 変化がなければ全て消える
+        let recs = transfer(&d, &t.0.join("e"), &Progress::default()).unwrap();
+        remove_copied(&recs).unwrap();
+        assert!(!exists(&d));
+    }
+
+    #[test]
+    fn failed_copy_leaves_nothing() {
+        let t = Tmp::new("part");
+        let (s, out) = (t.0.join("s"), t.0.join("out"));
+        fs::create_dir_all(s.join("ro")).unwrap();
+        fs::create_dir(&out).unwrap();
+        fs::write(s.join("ro/f"), "1").unwrap();
+        fs::set_permissions(s.join("ro"), Permissions::from_mode(0o500)).unwrap();
+        // 特殊ファイルはコピーできないので、途中で失敗する
+        assert!(std::process::Command::new("mkfifo").arg(s.join("zz")).status().unwrap().success());
+        assert!(paste(&s, &out, false, &Progress::default()).is_err());
+        assert!(names(&out).is_empty());
+        assert_eq!(names(&s), ["ro", "zz"]);
+        fs::set_permissions(s.join("ro"), Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn measures_total() {
+        let t = Tmp::new("size");
+        fs::create_dir(t.0.join("d")).unwrap();
+        fs::write(t.0.join("d/a"), [0; 100]).unwrap();
+        fs::write(t.0.join("b"), [0; 20]).unwrap();
+        let p = Progress::default();
+        let v = [t.0.join("d"), t.0.join("b")];
+        measure(&v, &t.0, true, &p);
+        assert_eq!(p.total.load(Relaxed), 120);
+        measure(&v, &t.0, false, &p);
+        assert_eq!(p.total.load(Relaxed), 0);
     }
 
     #[test]

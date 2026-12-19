@@ -450,7 +450,7 @@ fn footer(app: &mut App, row: &mut String, w: usize) -> Option<usize> {
                 Ask::Delete(v) => {
                     format!("Delete {} forever? This cannot be undone [y/N]", items(v.len()))
                 }
-                Ask::Quit => "Operation in progress. Abort and quit? [y/N]".into(),
+                Ask::Quit => "Operation in progress. Cancel it and quit? [y/N]".into(),
             };
             row.push_str(ERR);
             fit(row, &s, w);
@@ -461,7 +461,14 @@ fn footer(app: &mut App, row: &mut String, w: usize) -> Option<usize> {
 
     let mut right = String::new();
     if app.jobs > 0 {
-        let _ = write!(right, "working {}  ", human(app.progress.bytes.load(Relaxed)));
+        let (done, total) =
+            (app.progress.bytes.load(Relaxed), app.progress.total.load(Relaxed));
+        if total > 0 {
+            let pct = (done as u128 * 100 / total as u128).min(100);
+            let _ = write!(right, "{pct}% {}/{}  ", human(done), human(total));
+        } else {
+            let _ = write!(right, "working {}  ", human(done));
+        }
     }
     if app.opts.sort != Sort::Name || app.opts.reverse {
         let rev = if app.opts.reverse { " (rev)" } else { "" };
