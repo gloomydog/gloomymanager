@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::complete;
+use crate::find::{self, Found, Hit};
 use crate::listing::{self, Area, DirReq, Entry, Msg, Opts, Preview, PreviewReq, Sort, Stamp};
 use crate::open;
 use crate::ops::{self, Job, Progress, Trashed};
@@ -29,6 +31,7 @@ pub enum PromptKind {
     Filter,
     Rename,
     Create,
+    Find,
 }
 
 pub struct Prompt {
@@ -38,6 +41,45 @@ pub struct Prompt {
     pub text: String,
     /// text 内のバイト位置
     pub pos: usize,
+    /// 補完候補と、それがどの入力に対するものか
+    pub cands: Vec<String>,
+    cands_for: Option<String>,
+    /// 選んでいる候補
+    pub cand: Option<usize>,
+    /// 候補が届いたら補完する (Tab が先に押された)
+    tab: bool,
+}
+
+impl Prompt {
+    fn set(&mut self, text: String) {
+        self.pos = text.len();
+        self.text = text;
+    }
+
+    pub fn is_path(&self) -> bool {
+        self.kind == PromptKind::Filter && complete::is_path(&self.text)
+    }
+}
+
+/// サブフォルダを含む検索の状態。
+pub struct Find {
+    pub root: PathBuf,
+    pub found: Found,
+    pub sel: usize,
+    pub off: usize,
+    /// 最後に送った入力の番号
+    seq: u64,
+    tx: Sender<(u64, String)>,
+}
+
+impl Find {
+    pub fn searching(&self) -> bool {
+        !self.found.done || self.found.seq != self.seq
+    }
+
+    fn hit(&self) -> Option<&Hit> {
+        self.found.hits.get(self.sel)
+    }
 }
 
 pub enum Mode {
@@ -99,6 +141,7 @@ pub struct App {
     pub selected: HashSet<OsString>,
     pub clip: Option<(Vec<PathBuf>, bool)>,
     pub pick: Option<Pick>,
+    pub find: Option<Find>,
     pub opts: Opts,
     pub filter: String,
     pub mode: Mode,
@@ -110,6 +153,11 @@ pub struct App {
     /// 処理の後始末が済みしだい終了する
     quitting: bool,
     preview_stale: bool,
+    find_id: u64,
+    cand_id: u64,
+    cand_wait: bool,
+    goto_id: u64,
+    goto_wait: bool,
     focus: Option<OsString>,
     remembered: HashMap<PathBuf, OsString>,
     undo: Vec<Vec<Trashed>>,
@@ -158,6 +206,12 @@ impl App {
             selected: HashSet::new(),
             clip: None,
             pick: None,
+            find: None,
+            find_id: 0,
+            cand_id: 0,
+            cand_wait: false,
+            goto_id: 0,
+            goto_wait: false,
             opts: Opts { hidden: false, sort: Sort::Name, reverse: false },
             filter: String::new(),
             mode: Mode::Normal,
@@ -211,6 +265,10 @@ impl App {
         }
         self.focus = focus.or_else(|| self.remembered.get(&path).cloned());
         self.cwd = path;
+        self.find = None;
+        // 確認中の移動は取り消す
+        self.goto_id += 1;
+        self.goto_wait = false;
         self.entries.clear();
         self.view.clear();
         self.parent.clear();
@@ -260,6 +318,36 @@ impl App {
                 self.preview = preview;
                 self.preview_pending = false;
             }
+            Msg::Found(mut found) => {
+                if let Some(f) = self.find.as_mut().filter(|_| found.id == self.find_id) {
+                    // 結果が増えて並びが変わっても、選んでいる項目を保つ
+                    let keep = f.hit().filter(|_| f.sel > 0 && found.seq == f.found.seq);
+                    f.sel = keep
+                        .and_then(|k| found.hits.iter().position(|h| h.rel == k.rel))
+                        .unwrap_or(0);
+                    found.hits.shrink_to_fit();
+                    f.found = found;
+                }
+            }
+            Msg::Candidates { id, text, items } if id == self.cand_id => {
+                self.cand_wait = false;
+                if let Mode::Prompt(p) = &mut self.mode
+                    && p.text == text
+                {
+                    p.cands = items;
+                    p.cands_for = Some(text);
+                    if std::mem::take(&mut p.tab) {
+                        self.complete(1);
+                    }
+                }
+            }
+            Msg::Goto { id, result } if id == self.goto_id => {
+                self.goto_wait = false;
+                match result {
+                    Ok((dir, name)) => self.go(dir, name),
+                    Err(e) => self.fail(e),
+                }
+            }
             Msg::LaunchFailed(e) => self.fail(e),
             Msg::Job(d) => {
                 self.jobs -= 1;
@@ -287,7 +375,7 @@ impl App {
                 changed = true;
             }
             changed |= self.request_preview();
-            if !self.loading && !self.preview_pending {
+            if !self.loading && !self.preview_pending && !self.looking_up() {
                 return changed;
             }
             match self.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -298,6 +386,15 @@ impl App {
                 Err(_) => return changed,
             }
         }
+    }
+
+    /// 補完や移動先の確認を待っているか。
+    pub fn looking_up(&self) -> bool {
+        self.cand_wait || self.goto_wait
+    }
+
+    pub fn searching(&self) -> bool {
+        self.find.as_ref().is_some_and(Find::searching)
     }
 
     /// 画像は欄の大きさに合わせて変換するので、変わったら作り直す。
@@ -312,7 +409,10 @@ impl App {
         if self.loading {
             return false;
         }
-        let path = self.current().map(|e| self.cwd.join(&e.name));
+        let path = match &self.find {
+            Some(f) => f.hit().map(|h| f.root.join(&h.rel)),
+            None => self.current().map(|e| self.cwd.join(&e.name)),
+        };
         if path == self.preview_for && !self.preview_stale {
             return false;
         }
@@ -420,17 +520,123 @@ impl App {
             let s: String = s.chars().filter(|c| !c.is_control()).collect();
             p.text.insert_str(p.pos, &s);
             p.pos += s.len();
-            self.live_filter();
+            self.text_changed();
         }
     }
 
-    fn live_filter(&mut self) {
-        if let Mode::Prompt(p) = &self.mode
-            && p.kind == PromptKind::Filter
-            && p.text != self.filter
-        {
-            self.filter = p.text.clone();
-            self.apply_filter();
+    /// 入力が変わったときに、絞り込み・補完・検索へ反映する。
+    fn text_changed(&mut self) {
+        let Mode::Prompt(p) = &mut self.mode else { return };
+        match p.kind {
+            PromptKind::Filter => {
+                let path = p.is_path();
+                p.cand = None;
+                p.tab = false;
+                if p.cands_for.as_ref() != Some(&p.text) {
+                    p.cands.clear();
+                    p.cands_for = None;
+                }
+                // パスを入力している間は、今の一覧を絞り込まない
+                let filter = if path { String::new() } else { p.text.clone() };
+                if filter != self.filter {
+                    self.filter = filter;
+                    self.apply_filter();
+                }
+                if path {
+                    self.request_candidates();
+                }
+            }
+            PromptKind::Find => {
+                if let Some(f) = &mut self.find {
+                    f.seq += 1;
+                    let _ = f.tx.send((f.seq, p.text.clone()));
+                }
+            }
+            PromptKind::Rename | PromptKind::Create => {}
+        }
+    }
+
+    /// 応答しないサーバーでも入力が止まらないよう、候補は別スレッドで調べる。
+    fn request_candidates(&mut self) {
+        let Mode::Prompt(p) = &self.mode else { return };
+        if p.cands_for.as_ref() == Some(&p.text) {
+            return;
+        }
+        self.cand_id += 1;
+        self.cand_wait = true;
+        let (id, text, cwd) = (self.cand_id, p.text.clone(), self.cwd.clone());
+        let (hidden, tx) = (self.opts.hidden, self.tx.clone());
+        thread::spawn(move || {
+            let items = complete::candidates(&text, &cwd, hidden);
+            tx.send(Msg::Candidates { id, text, items })
+        });
+    }
+
+    /// Tab: 共通部分まで補い、それ以上決まらなければ候補を順に入れる。
+    fn complete(&mut self, d: isize) {
+        let Mode::Prompt(p) = &mut self.mode else { return };
+        if p.kind != PromptKind::Filter {
+            return;
+        }
+        let n = p.cands.len();
+        if let Some(i) = p.cand {
+            let i = (i as isize + d).rem_euclid(n as isize) as usize;
+            p.cand = Some(i);
+            p.set(p.cands[i].clone());
+            return;
+        }
+        if p.cands_for.as_ref() != Some(&p.text) {
+            p.tab = true;
+            return self.request_candidates();
+        }
+        let common = complete::common_prefix(&p.cands);
+        let longer = common.chars().count() > p.text.chars().count()
+            && common.to_lowercase().starts_with(&p.text.to_lowercase());
+        if n == 1 || longer {
+            let text = if n == 1 { p.cands[0].clone() } else { common.to_owned() };
+            p.set(text);
+            self.text_changed();
+        } else if n > 1 {
+            let i = if d > 0 { 0 } else { n - 1 };
+            p.cand = Some(i);
+            p.set(p.cands[i].clone());
+            // 絞り込みの途中から補完に移ったときは、一覧を元に戻す
+            if p.is_path() && !self.filter.is_empty() {
+                self.filter.clear();
+                self.apply_filter();
+            }
+        }
+    }
+
+    fn goto(&mut self, text: String) {
+        self.goto_id += 1;
+        self.goto_wait = true;
+        let (id, cwd, tx) = (self.goto_id, self.cwd.clone(), self.tx.clone());
+        thread::spawn(move || tx.send(Msg::Goto { id, result: complete::resolve(&text, &cwd) }));
+    }
+
+    fn start_find(&mut self) {
+        self.find_id += 1;
+        let (tx, rx) = channel();
+        let (root, hidden, id) = (self.cwd.clone(), self.opts.hidden, self.find_id);
+        let (r, out) = (root.clone(), self.tx.clone());
+        thread::spawn(move || find::worker(r, hidden, id, rx, out));
+        self.find = Some(Find { root, found: Found::default(), sel: 0, off: 0, seq: 0, tx });
+        self.prompt(PromptKind::Find, String::new(), 0);
+    }
+
+    /// 検索結果を開く。フォルダなら中に入り、ファイルならその場所へ移動する。
+    fn accept_find(&mut self) {
+        let Some(f) = &self.find else { return };
+        let Some(h) = f.hit() else { return };
+        let path = f.root.join(&h.rel);
+        let is_dir = h.is_dir;
+        self.mode = Mode::Normal;
+        if is_dir {
+            self.go(path, None);
+        } else {
+            let name = path.file_name().map(|n| n.to_owned());
+            self.go(path.parent().unwrap_or(Path::new("/")).to_owned(), name);
         }
     }
 
@@ -469,6 +675,35 @@ impl App {
 
     fn key_prompt(&mut self, code: KeyCode, ctrl: bool) {
         let Mode::Prompt(p) = &mut self.mode else { return };
+        if let Some(f) = self.find.as_mut().filter(|_| p.kind == PromptKind::Find) {
+            let last = f.found.hits.len().saturating_sub(1);
+            let sel = match code {
+                KeyCode::Up => Some(f.sel.saturating_sub(1)),
+                KeyCode::Down => Some(f.sel + 1),
+                KeyCode::Char('p') if ctrl => Some(f.sel.saturating_sub(1)),
+                KeyCode::Char('n') if ctrl => Some(f.sel + 1),
+                KeyCode::PageUp => Some(f.sel.saturating_sub(self.rows)),
+                KeyCode::PageDown => Some(f.sel + self.rows),
+                _ => None,
+            };
+            if let Some(s) = sel {
+                f.sel = s.min(last);
+                return;
+            }
+            if code == KeyCode::Enter {
+                return self.accept_find();
+            }
+        }
+        match code {
+            KeyCode::Tab => return self.complete(1),
+            KeyCode::BackTab => return self.complete(-1),
+            KeyCode::Down if !p.cands.is_empty() => return self.complete(1),
+            KeyCode::Up if !p.cands.is_empty() => return self.complete(-1),
+            _ => {}
+        }
+        let before = p.text.clone();
+        // 候補を選んだ状態で末尾から右へ進むと、それに決めて中の候補を出す
+        let settle = code == KeyCode::Right && p.cand.is_some() && p.pos == p.text.len();
         let prev = p.text[..p.pos].char_indices().next_back().map_or(0, |(i, _)| i);
         let next = p.pos + p.text[p.pos..].chars().next().map_or(0, char::len_utf8);
         match code {
@@ -498,10 +733,13 @@ impl App {
             }
             _ => {}
         }
-        self.live_filter();
+        if p.text != before || settle {
+            self.text_changed();
+        }
     }
 
     fn cancel_prompt(&mut self) {
+        self.find = None;
         if let Mode::Prompt(p) = std::mem::replace(&mut self.mode, Mode::Normal)
             && p.kind == PromptKind::Filter
         {
@@ -516,7 +754,8 @@ impl App {
             return;
         }
         let r = match p.kind {
-            PromptKind::Filter => return,
+            PromptKind::Filter if p.is_path() => return self.goto(p.text),
+            PromptKind::Filter | PromptKind::Find => return,
             PromptKind::Rename => {
                 let Some(old) = p.target else { return };
                 if old.to_string_lossy() == p.text {
@@ -554,7 +793,16 @@ impl App {
     }
 
     fn prompt(&mut self, kind: PromptKind, text: String, pos: usize) {
-        self.mode = Mode::Prompt(Prompt { target: self.current().map(|e| e.name.clone()), kind, text, pos });
+        self.mode = Mode::Prompt(Prompt {
+            target: self.current().map(|e| e.name.clone()),
+            kind,
+            text,
+            pos,
+            cands: vec![],
+            cands_for: None,
+            cand: None,
+            tab: false,
+        });
     }
 
     fn key_normal(&mut self, code: KeyCode, ctrl: bool) {
@@ -579,7 +827,7 @@ impl App {
                 KeyCode::Esc if self.filter.is_empty() => return self.end_pick(),
                 // 行き先を探すのに必要な操作だけを通す
                 KeyCode::Char(
-                    'j' | 'k' | 'h' | 'l' | 'g' | 'G' | '~' | '/' | '.' | 's' | 'S' | 'R' | 'a' | 'b' | '?',
+                    'j' | 'k' | 'h' | 'l' | 'g' | 'G' | '~' | '/' | '.' | 's' | 'S' | 'R' | 'a' | 'b' | 'f' | '?',
                 ) => {}
                 KeyCode::Char(_) => return,
                 _ => {}
@@ -689,6 +937,7 @@ impl App {
                 let n = f.len();
                 self.prompt(PromptKind::Filter, f, n);
             }
+            KeyCode::Char('f') => self.start_find(),
             KeyCode::Esc => {
                 self.selected.clear();
                 if !self.filter.is_empty() {

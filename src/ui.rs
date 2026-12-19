@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{App, Ask, Menu, Mode, PromptKind};
+use crate::app::{App, Ask, Find, Menu, Mode, Prompt, PromptKind};
 use crate::listing::{Entry, Preview, Sort};
 use crate::ops::{items, local_time};
 use crate::places::short;
@@ -37,7 +37,9 @@ const HELP: &[&str] = &[
     "  D              delete forever    a           create (end with / for dir)",
     "  Ctrl-c         cancel running operation",
     "View",
-    "  /              filter            Esc         clear filter and selection",
+    "  /              filter, or go to a path such as ~/Downloads (Tab: complete)",
+    "  f              find in subfolders (Enter: go there)",
+    "  Esc            clear filter and selection",
     "  .              hidden files      s / S       sort menu / reverse",
     "  R              reload",
     "Other",
@@ -277,8 +279,17 @@ fn render(app: &mut App, w: usize, h: usize) -> (Vec<String>, Cursor) {
     }
 
     let (pw, cw) = panes(w);
-    parent_pane(app, &mut rows[1..=body], pw);
-    current_pane(app, &mut rows[1..=body], pw, cw);
+    if let Some(f) = &mut app.find {
+        find_pane(f, &mut rows[1..=body], pw + cw);
+    } else {
+        parent_pane(app, &mut rows[1..=body], pw);
+        current_pane(app, &mut rows[1..=body], pw, cw);
+    }
+    if let Mode::Prompt(p) = &app.mode
+        && (p.is_path() || p.cand.is_some())
+    {
+        cands_popup(p, &mut rows[1..=body], pw + cw);
+    }
     if cw < w {
         preview_pane(app, &mut rows[1..=body], pw + cw + 1, w - pw - cw - 1);
     }
@@ -287,6 +298,56 @@ fn render(app: &mut App, w: usize, h: usize) -> (Vec<String>, Cursor) {
     }
     let cursor = footer(app, &mut rows[h - 1], w).map(|x| (x, h - 1));
     (rows, cursor)
+}
+
+/// 検索結果。名前の後に、それがあるフォルダを添える。
+fn find_pane(f: &mut Find, rows: &mut [String], w: usize) {
+    f.off = f.off.min(f.sel).max((f.sel + 1).saturating_sub(rows.len()));
+    let hits = &f.found.hits[f.off.min(f.found.hits.len())..];
+    for (i, (row, h)) in rows.iter_mut().zip(hits).enumerate() {
+        let mut name = h.rel.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if h.is_dir {
+            name.push('/');
+        }
+        let dir = h.rel.parent().map(|p| p.to_string_lossy()).unwrap_or_default();
+        let rev = if f.off + i == f.sel { REV } else { "" };
+        let nw = text_width(&name).min(w - 1);
+        row.push(' ');
+        row.push_str(if h.is_dir { DIR } else { "" });
+        row.push_str(rev);
+        fit(row, &name, nw);
+        row.push_str(RESET);
+        row.push_str(DIM);
+        row.push_str(rev);
+        fit(row, &format!("  {dir}"), w - 1 - nw);
+        row.push_str(RESET);
+    }
+}
+
+/// パスの補完候補。入力行のすぐ上に重ねる。
+fn cands_popup(p: &Prompt, rows: &mut [String], w: usize) {
+    let shown = p.cands.len().min(10).min(rows.len());
+    let first = p.cand.map_or(0, |i| (i + 1).saturating_sub(shown));
+    let top = rows.len() - shown;
+    let bw = 50.min(w);
+    for (i, (row, c)) in rows[top..].iter_mut().zip(&p.cands[first..]).enumerate() {
+        let name = &c[c.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1)..];
+        col(row, 0);
+        row.push_str(RESET);
+        row.push_str(MARK);
+        row.push('│');
+        row.push_str(RESET);
+        row.push_str(if name.ends_with('/') { DIR } else { "" });
+        if p.cand == Some(first + i) {
+            row.push_str(REV);
+        }
+        let more = i + 1 == shown && first + shown < p.cands.len();
+        let tail = if more { format!(" +{} ", p.cands.len() - first - shown) } else { String::new() };
+        let tw = text_width(&tail);
+        fit(row, &format!(" {name}"), bw.saturating_sub(1 + tw));
+        row.push_str(&tail);
+        row.push_str(RESET);
+    }
 }
 
 fn scroll(app: &mut App, body: usize) {
@@ -424,12 +485,22 @@ fn footer(app: &mut App, row: &mut String, w: usize) -> Option<usize> {
     match &app.mode {
         Mode::Prompt(p) => {
             let label = match p.kind {
+                PromptKind::Filter if p.is_path() => "Go to: ",
                 PromptKind::Filter => "/",
+                PromptKind::Find => "Find: ",
                 PromptKind::Rename => "Rename: ",
                 PromptKind::Create => "Create: ",
             };
             let lw = text_width(label);
-            let avail = w.saturating_sub(lw + 1).max(1);
+            let status = app.find.as_ref().map_or(String::new(), |f| {
+                let r = &f.found;
+                let more = if r.truncated { "+" } else { "" };
+                let state = if f.searching() { "  searching…" } else { "" };
+                format!("  {} of {}{more}{state}", r.total, r.scanned)
+            });
+            let sw = text_width(&status);
+            let sw = if lw + sw + 10 < w { sw } else { 0 };
+            let avail = w.saturating_sub(lw + 1 + sw).max(1);
             // カーソルが収まるように左側を送る
             let mut start = 0;
             while text_width(&p.text[start..p.pos]) >= avail {
@@ -438,7 +509,23 @@ fn footer(app: &mut App, row: &mut String, w: usize) -> Option<usize> {
             row.push_str(BOLD);
             row.push_str(label);
             row.push_str(RESET);
-            fit(row, &p.text[start..], avail);
+            let guide = match p.kind {
+                PromptKind::Filter => "filter this folder, or type a path such as ~/Downloads (Tab: complete)",
+                PromptKind::Find => "name to look for in subfolders",
+                _ => "",
+            };
+            if p.text.is_empty() && !guide.is_empty() {
+                row.push(' ');
+                row.push_str(DIM);
+                fit(row, guide, avail - 1);
+                row.push_str(RESET);
+            } else {
+                fit(row, &p.text[start..], avail);
+            }
+            if sw > 0 {
+                row.push_str(DIM);
+                row.push_str(&status);
+            }
             return Some((lw + text_width(&p.text[start..p.pos])).min(w - 1));
         }
         Mode::Confirm(a) => {
@@ -518,7 +605,8 @@ fn hints(app: &App, row: &mut String, w: usize) {
     let mut keys = vec![
         ("s", "sort"),
         (".", if app.opts.hidden { "hide dotfiles" } else { "show dotfiles" }),
-        ("/", "filter"),
+        ("/", "filter/go"),
+        ("f", "find"),
         ("m", "menu"),
         ("b", "places"),
         ("y", "copy"),

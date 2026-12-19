@@ -95,12 +95,20 @@ pub fn mount_inside(path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(find_inside(&fs::read("/proc/self/mountinfo").unwrap_or_default(), &path))
 }
 
-fn find_inside(mountinfo: &[u8], path: &Path) -> Option<PathBuf> {
+/// 全てのマウントポイント。
+pub fn mount_points() -> Vec<PathBuf> {
+    parse_points(&fs::read("/proc/self/mountinfo").unwrap_or_default()).collect()
+}
+
+fn parse_points(mountinfo: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
     mountinfo
         .split(|&b| b == b'\n')
         .filter_map(|l| l.split(|&b| b == b' ').nth(4))
         .map(unescape_octal)
-        .find(|m| m.starts_with(path))
+}
+
+fn find_inside(mountinfo: &[u8], path: &Path) -> Option<PathBuf> {
+    parse_points(mountinfo).find(|m| m.starts_with(path))
 }
 
 /// パスを含む最も深いマウントの種類。同じ場所に重なる場合は後のものが有効。

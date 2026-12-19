@@ -168,6 +168,11 @@ pub enum Msg {
     Parent { id: u64, entries: Vec<Entry> },
     Preview { id: u64, preview: Preview },
     Job(crate::ops::Done),
+    Found(crate::find::Found),
+    /// 入力 (text) に対する補完候補
+    Candidates { id: u64, text: String, items: Vec<String> },
+    /// 入力されたパスへの移動
+    Goto { id: u64, result: Result<(PathBuf, Option<OsString>), String> },
     /// 切り離して起動したアプリが起動できなかった
     LaunchFailed(String),
 

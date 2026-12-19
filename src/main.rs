@@ -1,4 +1,6 @@
 mod app;
+mod complete;
+mod find;
 mod listing;
 mod open;
 mod ops;
@@ -177,9 +179,11 @@ fn run(app: &mut App, sixel: bool) -> io::Result<()> {
             screen.draw(app, size)?;
         }
         // 待つものがあるときだけ短い間隔で起き、普段は眠っておく
-        let pending = app.loading || app.preview_pending;
+        let pending = app.loading || app.preview_pending || app.looking_up();
         let wait = if pending {
             5
+        } else if app.searching() {
+            30
         } else if app.jobs > 0 {
             50
         } else {
@@ -189,7 +193,7 @@ fn run(app: &mut App, sixel: bool) -> io::Result<()> {
         if event::poll(Duration::from_millis(wait))? {
             dirty = true;
             handle(app, event::read()?, &mut screen)?;
-        } else if !pending && app.jobs == 0 {
+        } else if !pending && app.jobs == 0 && !app.searching() {
             app.idle();
             dirty = true;
         }
