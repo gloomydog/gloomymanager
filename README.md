@@ -1,88 +1,141 @@
-# fm
+# gloomymanager
 
-軽量・高速な TUI ファイルマネージャー (Rust / Linux)。
+A small, fast TUI file manager for Linux, written in Rust.
+
+- Three panes (parent, current folder, preview) that adapt to the terminal width
+- Image previews (Sixel or block characters), decoded in a sandbox
+- Recursive file name search, and path completion to jump anywhere
+- Never overwrites existing files; deleted files go to the desktop trash and can be restored
+- Works well with network drives: slow servers don't freeze listing, completion or copying
+- Light on resources: about 3–4 MB of memory in an ordinary folder, and memory used for huge folders or searches is given back afterwards
+
+## Install
+
+Requires a recent stable [Rust](https://rustup.rs/) toolchain (1.88 or later).
 
 ```sh
-cargo install --path .
-fm [パス]
+cargo install --git https://github.com/gloomydog/gloomymanager
+gloomymanager [PATH]
 ```
 
-起動後 `?` でキー操作の一覧を表示します。
+Press `?` for the full list of keys.
 
-## 終了時のディレクトリにシェルも移動する
+Optional programs:
 
-`~/.bashrc` または `~/.zshrc` に追加し、`f` で起動します。
+| Program | Used for |
+|---|---|
+| [`chafa`](https://hpjansson.org/chafa/) | image previews |
+| [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) | sandboxing the image decoder (recommended) |
+| `xdg-utils` | opening files in their default application |
+| `cifs-utils` | connecting to SMB shares |
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `j` `k` / arrows, `g` `G`, `Ctrl-d` `Ctrl-u` | move the cursor |
+| `h` / `l`, `Enter` | parent folder / open |
+| `Space`, `v` | select / invert the selection |
+| `y` `x` `p` | copy, cut, paste |
+| `d`, `u` | move to trash, undo |
+| `D` | delete permanently (asks first) |
+| `r`, `a` | rename, create (end the name with `/` for a folder) |
+| `m`, or `→` on a file | action menu (Open / Move to / Copy to / Remove) |
+| `/` | filter this folder, or go to a path |
+| `f` | find in subfolders |
+| `b`, `~` | places, home |
+| `s`, `S`, `.` | sort menu, reverse, show hidden files |
+| `e`, `o`, `!` | editor, default application, shell |
+| `Ctrl-c`, `R`, `q` | cancel the running operation, reload, quit |
+
+**Go to a path.** Type a path such as `~/Downloads` or `/mnt` after `/`. `Tab` completes it; with several candidates, `Tab` / `Shift-Tab` cycles through them and `→` continues inside the chosen folder.
+
+**Find.** `f` looks for names containing every word you type, in any order. Hidden files are included while they are shown (`.`). Other mounted drives below the starting folder are not searched, and a search stops after 500,000 items.
+
+**Move and copy from the menu.** Browse to the destination, then press `Enter` to confirm.
+
+## Change the shell's directory on exit
+
+Add this to `~/.bashrc` or `~/.zshrc`, then start it with `f`:
 
 ```sh
 f() {
     local t d
     t=$(mktemp) || return
-    fm --cwd-file "$t" "$@"
+    gloomymanager --cwd-file "$t" "$@"
     d=$(cat "$t"); rm -f "$t"
     [ -n "$d" ] && cd -- "$d"
 }
 ```
 
-## 移動と検索
+## Configuration
 
-- `/` は開いているフォルダの絞り込みです。`~/Downloads` や `/mnt` のようなパスを入力すると、どこからでもそこへ移動します。`Tab` で補完し、候補が複数あれば `Tab` / `Shift-Tab` で選びます。`→` で選んだフォルダの中の候補へ進みます。
-- `f` はサブフォルダを含むファイル名の検索です。空白で区切った語を全て含むものを探します。`.` で隠しファイルを表示しているときは、それも対象になります。検索を始めた場所と別のドライブ (マウント) の中は探しません。
+Both files are optional and live in `~/.config/gloomymanager/` (or under `$XDG_CONFIG_HOME`).
 
-## 場所 (`b`)
+### `places`
 
-`~/.config/fm/places` に 1 行ずつ `名前 = パス` の形で書きます。メニューから現在地の追加と編集もできます。
+One `name = path` per line, shown in the `b` menu. The menu can also add the current folder or open this file.
 
 ```
 Home = ~
 nas = /mnt/nas
 ```
 
-## 開くアプリ
+### `open`
 
-`~/.config/fm/open` に `拡張子... = gui|tui コマンド` の形で書きます。`tui` は端末の中で動くアプリ、`gui` は別ウィンドウのアプリです。コマンドにはファイルが渡され、`{dir}` を書くと代わりに親フォルダが渡されます。
+Which application opens which extension, as `extensions... = gui|tui command`. Use `tui` for programs that run in the terminal and `gui` for those with their own window. The file is added to the end of the command; write `{dir}` to pass its folder instead.
 
 ```
-pdf epub = gui omnireader
-mp3 = tui music-tui {dir}
+pdf epub = gui zathura
+mp3 flac = tui mpv --no-video
+jpg png = gui imv {dir}
 ```
 
-設定のない種類は、下の「仕様」のとおりに開きます。`e` は常にエディタ、`o` は常に `xdg-open` です。
+For anything not listed, text files open in `$VISUAL` / `$EDITOR` (or the first of nvim, vim, vi and nano that is installed), and HTML and everything else open with `xdg-open`.
 
-## SMB (NAS) に接続する
+### Image previews
 
-OS の機能でマウントします (要 `cifs-utils`)。次のスクリプトが `/etc/fstab` に設定を追加し、以後は開いたときに自動でマウントされます。
+Sixel support is detected automatically. Set `FM_IMAGES=sixel` or `FM_IMAGES=symbols` to force a mode.
+
+## SMB shares (NAS)
+
+Shares are mounted by the system. This script adds one to `/etc/fstab` (keeping a backup) so that it is mounted on first access. It needs systemd and `cifs-utils`. Run it again to change the user name or password.
 
 ```sh
-sudo sh contrib/setup-cifs.sh //サーバー/共有名 /mnt/nas
+sudo sh contrib/setup-cifs.sh //server/share /mnt/nas
 ```
 
-## 仕様
+The password is stored in `/etc/cifs-<name>.cred`, readable only by root.
 
-- 画像のプレビューには [chafa](https://hpjansson.org/chafa/) を使います (任意)。foot など Sixel 対応の端末では実画像、それ以外ではブロック文字で表示します。`FM_IMAGES=sixel` / `symbols` で固定できます。
-- ファイル上で `→` を押すとメニュー (Open / Move / Copy / Remove) が開きます。ディレクトリや選択中の項目には `m` を使います。Move と Copy は、行き先のディレクトリまで移動して `Enter` で確定します。
-- テキストは `$VISUAL` / `$EDITOR` (未設定なら nvim, vim, vi, nano の順) で、それ以外と HTML は `xdg-open` で開きます (HTML の編集は `e`)。
-- コピー・移動・名前変更で既存ファイルを上書きしません。貼り付け先に同名があれば `_1` などを付けます。
-- `d` は FreeDesktop.org 仕様のゴミ箱 (`~/.local/share/Trash`) に移動します。
-- `cifs` や `nfs` などネットワーク上ではゴミ箱を使わず、`d` は確認のうえ完全に削除します。自動更新もしません (`R` で再読み込み)。
-- 選択はディレクトリを移動すると解除されます。コピー・切り取りの対象は保持されます。
+## How it handles your files
 
-## セキュリティ
+- Copying, moving and renaming never overwrite. When pasting, a name that is already taken gets a suffix such as `_1`.
+- Copies are written under a temporary name and renamed when complete. A failed or cancelled copy is cleaned up.
+- When moving between drives, originals are removed only after everything has been copied, and files that changed in the meantime are kept.
+- The trash follows the FreeDesktop.org specification (`~/.local/share/Trash`), so other applications can restore from it too.
+- On network drives (CIFS, NFS, sshfs, rclone) there is no trash: `d` deletes permanently after asking. Automatic refresh is off there; press `R`.
+- Folders that contain a mount point cannot be moved or deleted, so the contents of a mounted drive are not erased by accident.
+- Permissions and modification times are kept when copying. Extended attributes, ACLs and ownership are not.
 
-- 画像は `bubblewrap` (`bwrap`) で隔離した `chafa` で変換します。変換中は、対象の画像以外のユーザーのファイルとネットワークにアクセスできません。`bwrap` がない環境では隔離されず、メモリと CPU の上限だけがかかります。
-- ファイル名や内容に含まれる制御文字は、端末に送る前に無害化します。
-- マウントポイントを含むフォルダは、移動も削除もできません (NAS の中身を消さないため)。
+## Security
 
-## 構成
+- Images are decoded by `chafa` inside `bubblewrap`, with no network and no access to your files other than the image itself. **Without `bwrap` there is no such isolation**, only limits on memory and CPU time.
+- Control characters and text-direction overrides in file names and contents are neutralized before they reach the terminal.
+- File names are passed to programs as arguments and are never interpreted by a shell.
 
-| ファイル | 役割 |
+## Source layout
+
+| File | Role |
 |---|---|
-| `src/main.rs` | 引数、端末の設定、イベントループ |
-| `src/app.rs` | 状態とキー操作 |
-| `src/listing.rs` | 一覧の読み込み、ソート、プレビュー (別スレッド) |
-| `src/ops.rs` | コピー、移動、削除、ゴミ箱 (別スレッド) |
-| `src/complete.rs` | パスの入力と補完 |
-| `src/find.rs` | サブフォルダを含む検索 |
-| `src/open.rs` | 拡張子ごとに開くアプリの設定 |
-| `src/places.rs` | 「場所」、ネットワーク上かどうかの判別 |
-| `src/sandbox.rs` | 画像変換の隔離 |
-| `src/ui.rs` | 差分描画 |
+| `src/main.rs` | arguments, terminal setup, event loop |
+| `src/app.rs` | state and key handling |
+| `src/ui.rs` | differential rendering |
+| `src/listing.rs` | directory listing, sorting, previews (worker threads) |
+| `src/ops.rs` | copy, move, delete, trash (worker thread) |
+| `src/find.rs` | recursive search |
+| `src/complete.rs` | path input and completion |
+| `src/open.rs` | applications by extension |
+| `src/places.rs` | places, network drive detection |
+| `src/sandbox.rs` | image decoder sandbox |
+
+Run the tests with `cargo test`.

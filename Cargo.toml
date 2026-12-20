@@ -1,8 +1,11 @@
 [package]
-name = "fm"
+name = "gloomymanager"
 version = "0.1.0"
 edition = "2024"
-description = "軽量・高速な TUI ファイルマネージャー"
+rust-version = "1.88"
+description = "A small, fast TUI file manager for Linux"
+repository = "https://github.com/gloomydog/gloomymanager"
+readme = "README.md"
 
 [dependencies]
 crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"] }

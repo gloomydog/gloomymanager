@@ -21,7 +21,12 @@ pub fn config_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| home().map(|h| h.join(".config")))
-        .map(|d| d.join("fm"))
+        .map(|d| {
+            let dir = d.join("gloomymanager");
+            // 改名前の設定があれば、そのまま使う
+            let old = d.join("fm");
+            if !dir.exists() && old.is_dir() { old } else { dir }
+        })
 }
 
 pub fn load() -> Vec<Place> {

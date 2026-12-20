@@ -124,27 +124,47 @@ fn check_cancel(prog: &Progress) -> io::Result<()> {
     if prog.cancel.load(Relaxed) { Err(other("cancelled")) } else { Ok(()) }
 }
 
-fn numbered(name: &OsStr, n: u32) -> OsString {
-    if n == 0 {
+/// ファイル名の最大のバイト数 (Linux の NAME_MAX)。
+const NAME_MAX: usize = 255;
+
+/// n 番目の候補の名前。max バイトに収まらなければ、拡張子の手前を切り詰める。
+fn numbered(name: &OsStr, n: u32, max: usize) -> OsString {
+    if n == 0 && name.len() <= max {
         return name.to_owned();
     }
     let p = Path::new(name);
-    let mut s = p.file_stem().unwrap_or(name).to_owned();
-    s.push(format!("_{n}"));
-    if let Some(e) = p.extension() {
-        s.push(".");
-        s.push(e);
+    let (stem, ext) = match p.extension() {
+        Some(e) if e.len() <= 32 => (p.file_stem().unwrap_or(name), Some(e)),
+        _ => (name, None),
+    };
+    let mut tail = if n == 0 { OsString::new() } else { format!("_{n}").into() };
+    if let Some(e) = ext {
+        tail.push(".");
+        tail.push(e);
     }
+    let stem = stem.as_bytes();
+    let mut end = stem.len().min(max.saturating_sub(tail.len()));
+    // UTF-8 の文字の途中で切らない
+    while end > 0 && end < stem.len() && stem[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    let mut s = OsStr::from_bytes(&stem[..end]).to_owned();
+    s.push(tail);
     s
 }
 
+/// 同じディレクトリか。リンクを経由した別の表記も同じとみなす。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn paste(src: &Path, dir: &Path, cut: bool, prog: &Progress) -> io::Result<()> {
-    if cut && src.parent() == Some(dir) {
+    if cut && src.parent().is_some_and(|p| same_dir(p, dir)) {
         return Ok(());
     }
     let name = src.file_name().ok_or_else(|| other("path has no file name"))?;
     let dst = (0..)
-        .map(|n| dir.join(numbered(name, n)))
+        .map(|n| dir.join(numbered(name, n, NAME_MAX)))
         .find(|p| !exists(p))
         .unwrap();
     if cut {
@@ -205,16 +225,16 @@ fn move_path(src: &Path, dst: &Path, prog: &Progress) -> io::Result<()> {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             // 全てコピーできた場合にだけ元を消す
             let recs = transfer(src, dst, prog)?;
-            remove_copied(&recs)
+            remove_copied(src, &recs)
         }
         r => r,
     }
 }
 
 /// コピーした項目の記録。移動元の削除と、失敗時の後始末に使う。
+/// 項目の数だけ作るので、パスは起点からの相対だけを持つ。
 struct Rec {
-    src: PathBuf,
-    dst: PathBuf,
+    rel: Box<Path>,
     is_dir: bool,
     /// 読み始めた時点の移動元
     id: FileId,
@@ -222,6 +242,11 @@ struct Rec {
 
 /// (inode, サイズ, 更新時刻)。一致すれば内容は変わっていないとみなす。
 type FileId = (u64, u64, i64, i64);
+
+/// 起点そのものなら root のまま返す。空のパスを join すると末尾に / が付き、リンクをたどってしまう。
+fn at(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() { root.to_owned() } else { root.join(rel) }
+}
 
 fn file_id(m: &Metadata) -> FileId {
     (m.ino(), m.size(), m.mtime(), m.mtime_nsec())
@@ -233,42 +258,44 @@ fn transfer(src: &Path, dst: &Path, prog: &Progress) -> io::Result<Vec<Rec>> {
     guard_inside(src, dst)?;
     let dir = dst.parent().unwrap_or(Path::new("/"));
     let tmp = (0..)
-        .map(|n| dir.join(format!(".fm-part-{}-{n}", std::process::id())))
+        .map(|n| dir.join(format!(".gloomymanager-part-{}-{n}", std::process::id())))
         .find(|p| !exists(p))
         .unwrap();
     let mut recs = Vec::new();
-    match copy_tree(src, &tmp, prog, &mut recs).and_then(|()| rename_noreplace(&tmp, dst)) {
+    match copy_tree(src, &tmp, Path::new(""), prog, &mut recs).and_then(|()| rename_noreplace(&tmp, dst)) {
         Ok(()) => Ok(recs),
         Err(e) => {
-            discard(&recs);
+            discard(&tmp, &recs);
             Err(e)
         }
     }
 }
 
 /// 作りかけのコピーを消す。自分が作ったものだけを対象にする。
-fn discard(recs: &[Rec]) {
+fn discard(dst: &Path, recs: &[Rec]) {
     for r in recs.iter().filter(|r| r.is_dir) {
         // 書き込めない権限を写した後でも中身を消せるようにする
-        let _ = fs::set_permissions(&r.dst, Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(at(dst, &r.rel), Permissions::from_mode(0o700));
     }
     for r in recs.iter().rev() {
-        let _ = if r.is_dir { fs::remove_dir(&r.dst) } else { fs::remove_file(&r.dst) };
+        let p = at(dst, &r.rel);
+        let _ = if r.is_dir { fs::remove_dir(p) } else { fs::remove_file(p) };
     }
 }
 
 /// 移動元のうち、コピーした時点から変わっていないものだけを消す。
 /// コピー中に増えたり書き換えられたりしたものは残す。
-fn remove_copied(recs: &[Rec]) -> io::Result<()> {
+fn remove_copied(src: &Path, recs: &[Rec]) -> io::Result<()> {
     let mut err = None;
     for r in recs.iter().rev() {
+        let p = at(src, &r.rel);
         let res = if r.is_dir {
             // 空でなければ失敗するので、増えたファイルは消えない
-            fs::remove_dir(&r.src)
+            fs::remove_dir(&p)
         } else {
-            fs::symlink_metadata(&r.src).and_then(|m| {
+            fs::symlink_metadata(&p).and_then(|m| {
                 if file_id(&m) == r.id {
-                    fs::remove_file(&r.src)
+                    fs::remove_file(&p)
                 } else {
                     Err(other("changed while moving"))
                 }
@@ -306,13 +333,20 @@ fn measure(srcs: &[PathBuf], dir: &Path, always: bool, prog: &Progress) {
     prog.total.store(total, Relaxed);
 }
 
-fn copy_tree(src: &Path, dst: &Path, prog: &Progress, recs: &mut Vec<Rec>) -> io::Result<()> {
+/// from の中の rel を、to の中の同じ場所にコピーする。
+fn copy_tree(
+    from: &Path,
+    to: &Path,
+    rel: &Path,
+    prog: &Progress,
+    recs: &mut Vec<Rec>,
+) -> io::Result<()> {
     check_cancel(prog)?;
+    let (src, dst) = (&at(from, rel), &at(to, rel));
     let mut md = fs::symlink_metadata(src)?;
     let ft = md.file_type();
     let rec = |is_dir, m: &Metadata| Rec {
-        src: src.to_owned(),
-        dst: dst.to_owned(),
+        rel: rel.into(),
         is_dir,
         id: file_id(m),
     };
@@ -325,8 +359,7 @@ fn copy_tree(src: &Path, dst: &Path, prog: &Progress, recs: &mut Vec<Rec>) -> io
         DirBuilder::new().mode(0o700).create(dst)?;
         recs.push(rec(true, &md));
         for e in fs::read_dir(src)? {
-            let e = e?;
-            copy_tree(&e.path(), &dst.join(e.file_name()), prog, recs)?;
+            copy_tree(from, to, &rel.join(e?.file_name()), prog, recs)?;
         }
         File::open(dst)?
     } else if ft.is_file() {
@@ -413,7 +446,8 @@ fn trash_to(p: &Path, root: &Path, prog: &Progress) -> io::Result<Trashed> {
         DirBuilder::new().recursive(true).mode(0o700).create(d)?;
     }
     for n in 0.. {
-        let cand = numbered(name, n);
+        // 情報ファイルの名前も上限に収まるようにする
+        let cand = numbered(name, n, NAME_MAX - ".trashinfo".len());
         let file = files.join(&cand);
         if exists(&file) {
             continue;
@@ -542,6 +576,46 @@ mod tests {
     }
 
     #[test]
+    fn long_names_fit() {
+        let t = Tmp::new("long");
+        let p = Progress::default();
+        let name = format!("{}.txt", "あ".repeat(83));
+        let f = t.0.join(&name);
+        fs::write(&f, "1").unwrap();
+        paste(&f, &t.0, false, &p).unwrap();
+        assert!(t.0.join(format!("{}_1.txt", "あ".repeat(83))).exists());
+        let x = trash_to(&f, &t.0.join("Trash"), &p).unwrap();
+        assert!(!run(Job::Restore(vec![x]), &p).failed && f.exists());
+        for max in 4..40 {
+            let n = numbered(OsStr::new("日本語ファイル.txt"), 12, max.max(8));
+            assert!(n.len() <= max.max(8) && n.to_str().unwrap().ends_with("_12.txt"));
+        }
+        assert_eq!(numbered(OsStr::new("a.txt"), 0, 255), "a.txt");
+    }
+
+    #[test]
+    fn cut_into_same_dir_via_link_is_noop() {
+        let t = Tmp::new("samedir");
+        fs::create_dir(t.0.join("real")).unwrap();
+        fs::write(t.0.join("real/f"), "1").unwrap();
+        symlink(t.0.join("real"), t.0.join("ln")).unwrap();
+        paste(&t.0.join("real/f"), &t.0.join("ln"), true, &Progress::default()).unwrap();
+        assert_eq!(names(&t.0.join("real")), ["f"]);
+    }
+
+    #[test]
+    fn copies_link_itself() {
+        let t = Tmp::new("link");
+        fs::create_dir(t.0.join("real")).unwrap();
+        fs::write(t.0.join("real/f"), "1").unwrap();
+        symlink(t.0.join("real"), t.0.join("ln")).unwrap();
+        let recs = transfer(&t.0.join("ln"), &t.0.join("c"), &Progress::default()).unwrap();
+        assert_eq!(fs::read_link(t.0.join("c")).unwrap(), t.0.join("real"));
+        remove_copied(&t.0.join("ln"), &recs).unwrap();
+        assert!(!exists(&t.0.join("ln")) && t.0.join("real/f").exists());
+    }
+
+    #[test]
     fn trash_and_restore() {
         let t = Tmp::new("trash");
         let root = t.0.join("Trash");
@@ -592,12 +666,12 @@ mod tests {
         // コピーの後、削除の前に変化があった場合
         fs::write(s.join("edited"), "longer").unwrap();
         fs::write(s.join("added"), "new").unwrap();
-        assert!(remove_copied(&recs).is_err());
+        assert!(remove_copied(&s, &recs).is_err());
         assert_eq!(names(&s), ["added", "edited"]);
         assert_eq!(names(&d), ["edited", "same", "sub"]);
         // 変化がなければ全て消える
         let recs = transfer(&d, &t.0.join("e"), &Progress::default()).unwrap();
-        remove_copied(&recs).unwrap();
+        remove_copied(&d, &recs).unwrap();
         assert!(!exists(&d));
     }
 

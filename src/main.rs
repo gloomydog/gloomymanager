@@ -22,13 +22,13 @@ use app::{App, External};
 use listing::Area;
 
 const USAGE: &str = "\
-Usage: fm [OPTIONS] [PATH]
+Usage: gloomymanager [OPTIONS] [PATH]
 
   --cwd-file <FILE>  write the last directory to FILE on exit
   -h, --help         show this help
   -V, --version      show the version
 
-Press ? inside fm for the key bindings.";
+Press ? inside gloomymanager for the key bindings.";
 
 fn enter() -> io::Result<()> {
     terminal::enable_raw_mode()?;
@@ -46,6 +46,13 @@ fn leave() {
 extern "C" fn ignore_signal(_: libc::c_int) {}
 
 fn main() -> ExitCode {
+    // glibc はスレッドごとに別の領域から確保するため、スレッドをまたいで受け渡す一覧が
+    // 断片化して残りやすい。領域を 1 つにまとめ、空いた分を返せるようにする。
+    // SAFETY: 他のスレッドを作る前に呼ぶ
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
     let mut args = std::env::args_os().skip(1);
     let mut path: Option<PathBuf> = None;
     let mut cwd_file: Option<PathBuf> = None;
@@ -56,7 +63,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("-V" | "--version") => {
-                println!("fm {}", env!("CARGO_PKG_VERSION"));
+                println!("gloomymanager {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             Some("--cwd-file") => match args.next() {
@@ -104,7 +111,7 @@ fn main() -> ExitCode {
 }
 
 fn die(s: &str) -> ExitCode {
-    eprintln!("fm: {s}");
+    eprintln!("gloomymanager: {s}");
     ExitCode::FAILURE
 }
 

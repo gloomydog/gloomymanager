@@ -502,9 +502,13 @@ fn footer(app: &mut App, row: &mut String, w: usize) -> Option<usize> {
             let sw = if lw + sw + 10 < w { sw } else { 0 };
             let avail = w.saturating_sub(lw + 1 + sw).max(1);
             // カーソルが収まるように左側を送る
-            let mut start = 0;
-            while text_width(&p.text[start..p.pos]) >= avail {
-                start += p.text[start..].chars().next().map_or(1, char::len_utf8);
+            let (mut start, mut used) = (p.pos, 0);
+            for (i, c) in p.text[..p.pos].char_indices().rev() {
+                used += width(safe(c));
+                if used >= avail {
+                    break;
+                }
+                start = i;
             }
             row.push_str(BOLD);
             row.push_str(label);

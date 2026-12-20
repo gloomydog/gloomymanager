@@ -49,7 +49,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fm"
+name = "gloomymanager"
 version = "0.1.0"
 dependencies = [
  "crossterm",

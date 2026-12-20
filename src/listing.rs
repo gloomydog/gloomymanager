@@ -34,6 +34,12 @@ pub struct Entry {
     pub meta: Option<Meta>,
 }
 
+impl From<&fs::Metadata> for Meta {
+    fn from(m: &fs::Metadata) -> Self {
+        Meta { mode: m.mode(), size: m.size(), mtime: m.mtime() }
+    }
+}
+
 impl Entry {
     pub fn load_meta(&mut self, dir: &Path) -> Meta {
         if let Some(m) = self.meta {
@@ -43,7 +49,7 @@ impl Entry {
         // リンクは参照先を優先し、切れていればリンク自身を見る
         let m = fs::metadata(&p)
             .or_else(|_| fs::symlink_metadata(&p))
-            .map(|m| Meta { mode: m.mode(), size: m.size(), mtime: m.mtime() })
+            .map(|m| Meta::from(&m))
             .unwrap_or(Meta { mode: 0, size: 0, mtime: 0 });
         self.meta = Some(m);
         m
@@ -117,9 +123,16 @@ pub fn list_dir(dir: &Path, opts: Opts) -> io::Result<Vec<Entry>> {
         // d_type で判別できるため、通常のファイルでは stat が発生しない
         let Ok(ft) = e.file_type() else { continue };
         let is_link = ft.is_symlink();
-        let is_dir = ft.is_dir() || (is_link && fs::metadata(e.path()).is_ok_and(|m| m.is_dir()));
-        v.push(Entry { name, is_dir, is_link, meta: None });
+        // リンク先は応答しないサーバーかもしれないので、描画中に調べ直さなくて済むよう残しておく
+        let target = if is_link {
+            fs::metadata(e.path()).or_else(|_| fs::symlink_metadata(e.path())).ok()
+        } else {
+            None
+        };
+        let is_dir = ft.is_dir() || target.as_ref().is_some_and(|m| m.is_dir());
+        v.push(Entry { name, is_dir, is_link, meta: target.as_ref().map(Meta::from) });
     }
+    v.shrink_to_fit();
     // リモートでは描画中に通信が発生しないよう、ここで全て取得しておく
     if matches!(opts.sort, Sort::Size | Sort::Time) || is_remote(dir) {
         for e in &mut v {
@@ -175,7 +188,6 @@ pub enum Msg {
     Goto { id: u64, result: Result<(PathBuf, Option<OsString>), String> },
     /// 切り離して起動したアプリが起動できなかった
     LaunchFailed(String),
-
 }
 
 pub struct DirReq {
@@ -239,7 +251,9 @@ fn make_preview(r: &PreviewReq, newest: &AtomicU64) -> io::Result<Preview> {
         if v.is_empty() {
             return Ok(Preview::Info("(empty directory)".into()));
         }
+        // 巨大なフォルダでも、表示する分だけを保持する
         v.truncate(r.lines);
+        v.shrink_to_fit();
         return Ok(Preview::Dir(v));
     }
     // FIFO やデバイスを開くとブロックしうるので触らない
@@ -399,7 +413,10 @@ fn only_sgr(s: &str) -> String {
                 continue;
             }
             it.next();
-            if let Some((j, 'm')) = it.by_ref().find(|(_, c)| ('@'..='~').contains(c)) {
+            if let Some((j, 'm')) = it.by_ref().find(|(_, c)| ('@'..='~').contains(c))
+                // 途中に別の制御文字を紛れ込ませたものは通さない
+                && s[i + 2..j].bytes().all(|b| matches!(b, b'0'..=b'9' | b';' | b':'))
+            {
                 out.push_str(&s[i..=j]);
             }
         } else if !c.is_control() {
@@ -427,6 +444,7 @@ mod tests {
     #[test]
     fn keeps_only_colors() {
         assert_eq!(only_sgr("\x1b[?25l\x1b[0m\x1b[38;2;1;2;3m▄\x1b[2Jx\x1b"), "\x1b[0m\x1b[38;2;1;2;3m▄x");
+        assert_eq!(only_sgr("a\x1b[\u{90}mb\x1b[\x1b7mc\x1b[1\nmd"), "abcd");
     }
 
     #[test]

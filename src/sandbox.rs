@@ -26,7 +26,7 @@ fn limit(c: &mut Command, no_write: bool) {
     // SAFETY: setsid と setrlimit は async-signal-safe で、メモリ確保もしない
     unsafe {
         c.pre_exec(move || {
-            // /dev/tty 経由で fm への入力を横取りされないようにする
+            // /dev/tty 経由で gloomymanager への入力を横取りされないようにする
             libc::setsid();
             let set = |r, n| {
                 let l = libc::rlimit { rlim_cur: n, rlim_max: n };

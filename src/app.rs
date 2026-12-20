@@ -152,6 +152,8 @@ pub struct App {
     pub quit: bool,
     /// 処理の後始末が済みしだい終了する
     quitting: bool,
+    /// 大きな一覧や検索結果を手放した後、空いたメモリをまだ OS に返していない
+    trim: bool,
     preview_stale: bool,
     find_id: u64,
     cand_id: u64,
@@ -175,6 +177,15 @@ pub struct App {
     dir_tx: Sender<DirReq>,
     preview_tx: Sender<PreviewReq>,
     job_tx: Sender<Job>,
+}
+
+/// 解放済みで抱え込まれているメモリを OS に返す。
+fn release_memory() {
+    // SAFETY: 引数以外に前提のない関数で、どのスレッドからも呼べる
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 impl App {
@@ -224,6 +235,7 @@ impl App {
             external: None,
             quit: false,
             quitting: false,
+            trim: false,
             preview_stale: false,
             focus,
             remembered: HashMap::new(),
@@ -290,6 +302,7 @@ impl App {
         match m {
             Msg::Dir { id, remote, stamp, result } if id == self.dir_id => {
                 self.loading = false;
+                self.trim = true;
                 self.stamp = stamp;
                 self.remote = remote;
                 // 読み込み中に動かしたカーソルも保つため、差し替える直前の位置を使う
@@ -316,6 +329,7 @@ impl App {
             Msg::Parent { id, entries } if id == self.dir_id => self.parent = entries,
             Msg::Preview { id, preview } if id == self.preview_id => {
                 self.preview = preview;
+                self.trim = true;
                 self.preview_pending = false;
             }
             Msg::Found(mut found) => {
@@ -438,6 +452,9 @@ impl App {
 
     /// 入力がないときに定期的に呼ばれ、外部からの変更を取り込む。
     pub fn idle(&mut self) {
+        if std::mem::take(&mut self.trim) {
+            release_memory();
+        }
         // リモートは通信が発生するため監視しない (R で再読み込み)
         if self.loading || self.remote {
             return;
@@ -453,7 +470,10 @@ impl App {
         } else {
             // 表示中のサイズや日時を最新に保つ
             for &i in self.view.iter().skip(self.off).take(self.rows) {
-                self.entries[i].meta = None;
+                // リンク先は応答を待たされることがあるので、再読み込みのときにだけ調べる
+                if !self.entries[i].is_link {
+                    self.entries[i].meta = None;
+                }
             }
         }
     }
@@ -517,7 +537,17 @@ impl App {
 
     pub fn paste_text(&mut self, s: &str) {
         if let Mode::Prompt(p) = &mut self.mode {
-            let s: String = s.chars().filter(|c| !c.is_control()).collect();
+            // パスの長さの上限を超える分は捨てる (巨大な貼り付けで固まらないように)
+            let mut room = (libc::PATH_MAX as usize).saturating_sub(p.text.len());
+            let s: String = s
+                .chars()
+                .filter(|c| !c.is_control())
+                .take_while(|c| {
+                    let ok = c.len_utf8() <= room;
+                    room = room.saturating_sub(c.len_utf8());
+                    ok
+                })
+                .collect();
             p.text.insert_str(p.pos, &s);
             p.pos += s.len();
             self.text_changed();
@@ -740,6 +770,7 @@ impl App {
 
     fn cancel_prompt(&mut self) {
         self.find = None;
+        self.trim = true;
         if let Mode::Prompt(p) = std::mem::replace(&mut self.mode, Mode::Normal)
             && p.kind == PromptKind::Filter
         {
@@ -754,7 +785,8 @@ impl App {
             return;
         }
         let r = match p.kind {
-            PromptKind::Filter if p.is_path() => return self.goto(p.text),
+            // 一覧にある候補を選んだときは / を含まないこともある
+            PromptKind::Filter if p.is_path() || p.cand.is_some() => return self.goto(p.text),
             PromptKind::Filter | PromptKind::Find => return,
             PromptKind::Rename => {
                 let Some(old) = p.target else { return };
@@ -1176,7 +1208,7 @@ impl App {
         self.launch(cmd, name.into());
     }
 
-    /// fm から切り離して起動する。
+    /// gloomymanager から切り離して起動する。
     fn launch(&mut self, mut cmd: Command, name: String) {
         match cmd
             .stdin(Stdio::null())
