@@ -2,6 +2,8 @@
 
 A small, fast TUI file manager for Linux, written in Rust.
 
+![gloomymanager showing the parent folder, the current folder and a preview](docs/screenshot.png)
+
 - Three panes (parent, current folder, preview) that adapt to the terminal width
 - Image previews (Sixel or block characters), decoded in a sandbox
 - Recursive file name search, and path completion to jump anywhere
@@ -139,3 +141,7 @@ The password is stored in `/etc/cifs-<name>.cred`, readable only by root.
 | `src/sandbox.rs` | image decoder sandbox |
 
 Run the tests with `cargo test`.
+
+## License
+
+[MIT](LICENSE)
